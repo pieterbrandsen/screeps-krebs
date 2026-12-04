@@ -83,10 +83,12 @@ fn str_param<'a>(b: &'a Json, k: &str) -> Option<&'a str> {
     b.get(k).and_then(Json::as_str)
 }
 
-/// POST /api/auth/signin
+/// POST /api/auth/signin. Each field from the body, else the query string, as passport-local's `lookup(req.body, f) ||
+/// lookup(req.query, f)` reads it under screepsmod-auth: clients sign in with `?email=..&password=..` and an empty body.
 pub fn signin(req: &Request, ctx: &ApiCtx) -> Response {
     let b = req.body();
-    let (Some(email), Some(password)) = (str_param(&b, "email"), str_param(&b, "password")) else {
+    let field = |k: &str| str_param(&b, k).or_else(|| req.param(k));
+    let (Some(email), Some(password)) = (field("email"), field("password")) else {
         return Response::unauthorized();
     };
     let view = ctx.published.get();
@@ -189,6 +191,13 @@ mod tests {
         let carol = authlib::check_token(j.get("token").and_then(Json::as_str).unwrap(), &view).unwrap();
         assert_eq!(fake::run(signin, &ctx, "POST", "/api/auth/signin", r#"{"email":"c@x.io","password":"hunter22"}"#).0, 200);
         assert_eq!(fake::run(signin, &ctx, "POST", "/api/auth/signin", r#"{"email":"carol","password":"wrong"}"#).0, 401);
+        // passport-local's query fallback: an empty body with the fields in the query string (the history tracker's form)
+        let (st, q) = fake::run(signin, &ctx, "POST", "/api/auth/signin?email=Carol&password=hunter22", "");
+        assert_eq!(st, 200, "query sign-in: {}", q.stringify());
+        assert_eq!(authlib::check_token(q.get("token").and_then(Json::as_str).unwrap(), &view), Some(carol));
+        assert_eq!(fake::run(signin, &ctx, "POST", "/api/auth/signin?email=carol&password=wrong", "").0, 401);
+        assert_eq!(fake::run(signin, &ctx, "POST", "/api/auth/signin?email=carol&password=wrong", r#"{"password":"hunter22"}"#).0, 200, "the body wins per field");
+        assert_eq!(fake::run(signin, &ctx, "POST", "/api/auth/signin?email=carol", "").0, 401);
         let basic = format!("Basic {}", util::base64::encode(b"carol:hunter22"));
         assert_eq!(basic_user(&view, &basic), Some(carol));
         assert_eq!(basic_user(&view, &format!("Basic {}", util::base64::encode(b"carol:nope"))), None);
